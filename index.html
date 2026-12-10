@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Stage 0: Voice test</title>
+<style>
+ body{font-family:-apple-system,system-ui,sans-serif;background:#10141c;color:#e8ecf3;margin:0;padding:16px;max-width:560px;margin:auto}
+ button,select{font-size:18px;padding:12px 16px;border-radius:10px;border:0;margin:4px 0;width:100%}
+ button{background:#2d7ff9;color:#fff} button:disabled{background:#445}
+ #word{font-size:44px;text-align:center;margin:18px 0;min-height:56px}
+ #word.es{color:#ffb454} #word.en{color:#59d0ff}
+ #heard{text-align:center;font-size:20px;min-height:28px}
+ .ok{color:#6fe38a}.bad{color:#ff6b6b}
+ #log{font-size:14px;white-space:pre-wrap;background:#171d29;padding:10px;border-radius:8px;margin-top:10px}
+ progress{width:100%}
+</style></head><body>
+<h2>Stage 0: voice recognition test</h2>
+<label>Words to test
+<select id="type"><option value="all">Core + slang</option><option value="core">Core only</option><option value="slang">Slang only</option></select></label>
+<label>Test type
+<select id="ttype"><option value="read">Read the answer aloud (tests the microphone only)</option><option value="translate">Translate from memory (tests you)</option></select></label>
+<label>Recognizers
+<select id="mode"><option value="needed">Only the one needed per word</option><option value="both">Both running (English + Spanish)</option></select></label>
+<button id="start">Start (loads models, asks for mic)</button>
+<progress id="prog" value="0" max="100" hidden></progress>
+<div id="status"></div>
+<div id="word"></div>
+<div id="heard"></div>
+<button id="stop" hidden>Stop and show summary</button>
+<div id="log"></div>
+<script src="vosk.js"></script>
+<script>
+const CFG={ANSWER_TIMEOUT_MS:7000,COLLECT_MS:350,PAUSE_MS:900,MODELS:{en:'models/en.tar.gz',es:'models/es.tar.gz'}};
+const $=id=>document.getElementById(id);
+let rows=[],rec={},audioCtx,running=false,cur=null,attempts=[];
+const norm=s=>s.toLowerCase().trim();
+function parseCSV(t){const out=[];for(const line of t.split(/\r?\n/).slice(1)){if(!line.trim())continue;
+ const p=line.split(',');out.push({es:norm(p[0]),en:norm(p[1]),type:p[2]});}return out;}
+function status(s){$('status').textContent=s}
+async function boot(){
+ $('start').disabled=true;
+ const res=await fetch('vocab_180.csv');rows=parseCSV(await res.text());
+ const type=$('type').value;if(type!=='all')rows=rows.filter(r=>r.type===type);
+ const all=parseCSV(await (await fetch('vocab_180.csv')).text());
+ const gEn=JSON.stringify([...new Set(all.map(r=>r.en)),'[unk]']);
+ const gEs=JSON.stringify([...new Set(all.map(r=>r.es)),'[unk]']);
+ $('prog').hidden=false;
+ try{
+  const t0=performance.now();
+  status('Loading English model...');
+  const mEn=await Vosk.createModel(CFG.MODELS.en);$('prog').value=40;
+  status('Loading Spanish model...');
+  const mEs=await Vosk.createModel(CFG.MODELS.es);$('prog').value=80;
+  status('Starting microphone...');
+  const stream=await navigator.mediaDevices.getUserMedia({audio:{channelCount:1,echoCancellation:true,noiseSuppression:true}});
+  audioCtx=new (window.AudioContext||window.webkitAudioContext)();
+  if(audioCtx.state==='suspended')await audioCtx.resume();
+  const sr=audioCtx.sampleRate;
+  rec.en=new mEn.KaldiRecognizer(sr,gEn);rec.es=new mEs.KaldiRecognizer(sr,gEs);
+  for(const k of ['en','es']){rec[k].setWords(true);rec[k].on('result',m=>onResult(k,m.result));}
+  const src=audioCtx.createMediaStreamSource(stream);
+  const node=audioCtx.createScriptProcessor(4096,1,1);
+  node.onaudioprocess=e=>{
+   const mode=$('mode').value;
+   const need=cur&&mode==='needed'?(cur.askLang==='en'?'es':'en'):null; // answer language
+   for(const k of ['en','es']){ if(need&&k!==need)continue; try{rec[k].acceptWaveform(e.inputBuffer);}catch(_){} }
+  };
+  src.connect(node);node.connect(audioCtx.destination);
+  $('prog').value=100;
+  status('Ready. Load time '+((performance.now()-t0)/1000).toFixed(1)+' s. Say the translation of each word.');
+  $('stop').hidden=false;running=true;next();
+ }catch(err){status('Error: '+err+'  (check that models/en.tar.gz and models/es.tar.gz exist, and you are on https or localhost)');$('start').disabled=false;}
+}
+let collect=null;
+function next(){
+ if(!running)return;
+ const r=rows[Math.floor(Math.random()*rows.length)];
+ const askLang=Math.random()<0.5?'en':'es';           // language shown on screen
+ for(const k of ['en','es']){try{rec[k].retrieveFinalResult();}catch(_){}}
+ cur={acceptAfter:performance.now()+350,row:r,askLang,shown:askLang==='en'?r.en:r.es,target:askLang==='en'?r.es:r.en,t0:performance.now(),cands:[]};
+ $('word').innerHTML=$('ttype').value==='read'?'<small style="font-size:20px;opacity:.7">'+cur.shown+'</small><br>say: '+cur.target:cur.shown;$('word').className=askLang;$('heard').textContent='';
+ clearTimeout(cur.timer);
+ cur.timer=setTimeout(()=>finish(true),CFG.ANSWER_TIMEOUT_MS);
+}
+function onResult(k,res){
+ if(!cur||cur.done||performance.now()<cur.acceptAfter)return;
+ const text=(res.text||'').trim();if(!text||text==='[unk]')return;
+ const confs=(res.result||[]).map(w=>w.conf);const conf=confs.length?confs.reduce((a,b)=>a+b,0)/confs.length:0;
+ cur.cands.push({k,text,conf,ms:performance.now()-cur.t0});
+ if(!cur.collecting){cur.collecting=true;setTimeout(()=>finish(false),CFG.COLLECT_MS);}
+}
+function finish(timeout){
+ if(!cur||cur.done)return;cur.done=true;clearTimeout(cur.timer);if(timeout){for(const k of ['en','es']){try{rec[k].retrieveFinalResult();}catch(_){}}}
+ let best=cur.cands.sort((a,b)=>b.conf-a.conf)[0];
+ const ansK=cur.askLang==='en'?'es':'en';
+ const ansBest=cur.cands.filter(c=>c.k===ansK)[0], otherBest=cur.cands.filter(c=>c.k!==ansK)[0];
+ const a={shown:cur.shown,target:cur.target,heard:best?best.text:'(nothing)',conf:best?best.conf:0,ms:best?Math.round(best.ms):null,
+   from:best?best.k:'-',ansHeard:ansBest?ansBest.text:'(nothing)',ansOk:!!ansBest&&norm(ansBest.text)===norm(cur.target),otherHeard:otherBest?otherBest.text:'(nothing)',ok:!!best&&norm(best.text)===norm(cur.target),silent:!best};
+ attempts.push(a);
+ $('heard').innerHTML=a.silent?'<span class="bad">no result</span>':(a.ok?'<span class="ok">✔ ':'<span class="bad">✘ ')+a.heard+' ('+a.conf.toFixed(2)+', '+a.ms+' ms)</span>';
+ updateLog();setTimeout(next,CFG.PAUSE_MS+(timeout?700:0));
+}
+function updateLog(){
+ const n=attempts.length,ok=attempts.filter(a=>a.ok).length,sil=attempts.filter(a=>a.silent).length;
+ const ms=attempts.filter(a=>a.ms).map(a=>a.ms);const avg=ms.length?Math.round(ms.reduce((a,b)=>a+b,0)/ms.length):0;
+ $('log').textContent=`Attempts ${n} | correct ${ok} (${n?Math.round(100*ok/n):0}%) | no result ${sil} | avg time to result ${avg} ms`;
+}
+$('stop').onclick=()=>{running=false;if(cur)clearTimeout(cur.timer);
+ const bad=attempts.filter(a=>!a.ansOk).map(a=>`${a.shown} -> wanted "${a.target}" | right-language recognizer: "${a.ansHeard}" | other recognizer: "${a.otherHeard}" | picked: "${a.heard}" (${a.conf.toFixed(2)})`);
+ const ansPct=Math.round(100*attempts.filter(a=>a.ansOk).length/Math.max(1,attempts.length));
+ const pickPct=Math.round(100*attempts.filter(a=>a.ok).length/Math.max(1,attempts.length));
+ const byDir=d=>{const x=attempts.filter(a=>a.from!=='-'&&((d==='toES')===(a.target&&rows.some(r=>r.es===a.target))));return x;};
+ const esA=attempts.filter(a=>rows.some(r=>r.es===a.target)),enA=attempts.filter(a=>rows.some(r=>r.en===a.target)&&!rows.some(r=>r.es===a.target));
+ const pct=x=>x.length?Math.round(100*x.filter(a=>a.ok).length/x.length)+'%':'n/a';
+ $('log').textContent=`SUMMARY (mode: ${$('mode').value})\nRight-language recognizer alone: ${ansPct}% | after picking by confidence: ${pickPct}%\nSpoken Spanish accuracy: ${pct(esA)} (${esA.length})\nSpoken English accuracy: ${pct(enA)} (${enA.length})\n\nMISSES:\n`+bad.join('\n');
+ $('word').textContent='';};
+$('start').onclick=boot;
+</script></body></html>
